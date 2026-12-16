@@ -1,0 +1,38 @@
+# Per-rule raw bsub arguments for the Snakemake-Profiles/lsf profile.
+# NOTE: entries here OVERRIDE the `queue` set in a rule's resources: block, so this file is
+# the authoritative place for queue selection.
+__default__:
+  - ""
+
+qc_raw:
+  - "-q normal"
+
+# GPU rules. Request form copied from the mrVI pipeline
+# (endotyping_scrna/mrVI/configs/cluster_config.yaml), which uses the general `gpu` queue and
+# asks for one exclusive device, rather than pinning to the `gpu-normal` queue and a named
+# host - that combination was rejected by bsub with exit status 255.
+scVI:
+  - "-q gpu -gpu num=1:j_exclusive=yes"
+
+scVI_default:
+  - "-q gpu -gpu num=1:j_exclusive=yes"
+
+scANVI:
+  - "-q gpu -gpu num=1:j_exclusive=yes"
+
+batch_correction_benchmarking:
+  - "-q gpu -gpu num=1:j_exclusive=yes"
+
+# Round 2 works on one cell type at a time and the rules below now size their memory from
+# their input, so they no longer need teramem (was "-q teramem" for the two marked).
+make_dummy_best_batch_file:
+  - "-q normal"
+
+get_umap:
+  - "-q normal"
+
+cluster_array:
+  - "-q normal"
+
+aggregate:
+  - "-q teramem"

@@ -862,6 +862,21 @@ def main():
     depth_count.to_csv(f"{tabpath}/depth_count_pre_cell_filtration2.csv", index=False)
     
     # bind to anndata
+    # Any obs column carried over from a previous round that also exists in depth_count has to
+    # go, or the merge below suffixes BOTH to <col>_x / <col>_y. The suffixed names then miss
+    # the astype(float) on the next line, so an object-dtype column such as nCells_y survives
+    # and the later write_h5ad dies with:
+    #   TypeError: Can't implicitly convert non-string objects to strings
+    # This used to be gated on "samples_keep" being present, which missed inputs that carry
+    # nCells (etc.) without it - e.g. the per-cell-type objects from 000-filter_h5ad.py.
+    # depth_count's own disease_tissue is dropped at the merge, so keep the obs copy of it.
+    cols_to_remove = [col for col in adata.obs.columns
+                      if col in depth_count.columns
+                      and col not in ("samp_tissue", "disease_tissue")]
+    if cols_to_remove:
+        print(f"Replacing obs columns that collide with depth_count: {cols_to_remove}")
+        adata.obs.drop(columns=cols_to_remove, inplace=True)
+    
     adata.obs.reset_index(inplace=True)
     adata.obs = adata.obs.merge(depth_count.drop(columns="disease_tissue"), how="left", on="samp_tissue")
     columns_to_convert = [col for col in adata.obs.columns if col in depth_count.columns and col != 'High_cell_sample' and col != "samp_tissue" and col != "samples_keep" and col != "disease_tissue"]

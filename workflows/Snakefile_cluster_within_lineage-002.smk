@@ -1,8 +1,38 @@
-configfile: "configs/config_cluster_within_lineage.yaml" # round2 config + cluster within lineage
+configfile: "configs/config_subcluster_within_celltype.yaml" # round2 config + subcluster WITHIN cell type
+inputdir = "/lustre/scratch125/humgen/projects_v2/ibdresponse/analysis/bradley_analysis/endotyping_scrna/mrVI/input/figures/per_celltype"
+
+# The {tissue} wildcard is a CELL TYPE here. AVAILABLE is whatever 000-filter_h5ad.py wrote:
+# that script applies all the QC, so cell types its sample/coverage rules emptied are simply
+# absent from the directory and never get subclustered.
+import glob, os, re, sys
+AVAILABLE = sorted(os.path.basename(f)[:-len(".h5ad")]
+                   for f in glob.glob(os.path.join(inputdir, "*.h5ad")))
+if not AVAILABLE:
+    raise ValueError(f"No .h5ad found in {inputdir}")
+
+# Optional subset: list one or more cell types under `tissue:` in the config to run just those
+# (e.g. a single one as a first test). Omit the key, or leave it empty, to run all of them.
+CELLTYPES = config.get("tissue") or AVAILABLE
+if isinstance(CELLTYPES, str):
+    CELLTYPES = [CELLTYPES]
+unknown = [c for c in CELLTYPES if c not in AVAILABLE]
+if unknown:
+    raise ValueError(
+        f"config['tissue'] names cell types with no h5ad in {inputdir}: {unknown}. "
+        f"Available: {AVAILABLE}")
+# stderr, NOT stdout: the submit script pipes `snakemake --dag` into `dot`, so anything on
+# stdout here corrupts the graphviz input ("syntax error in line 1").
+print(f"Subclustering {len(CELLTYPES)} of {len(AVAILABLE)} available cell types: {CELLTYPES}",
+      file=sys.stderr)
+
+# Cell-type names contain '-' and '.'. Constrain to everything on disk, not just the selected
+# subset, so an explicit target for another cell type still resolves.
+wildcard_constraints:
+    tissue="|".join(re.escape(c) for c in AVAILABLE)
 
 rule all:
     input:
-        expand("results/{tissue}/objects/adata_clusters_post_clusterQC.h5ad", tissue=config["tissue"])
+        expand("results/{tissue}/objects/adata_clusters_post_clusterQC.h5ad", tissue=CELLTYPES)
 
 # Define memory increment function
 def increment_memory(base_memory):
@@ -10,19 +40,74 @@ def increment_memory(base_memory):
         return base_memory * (2 ** (attempt - 1))
     return mem
 
+# Memory scaled to the size of the rule's input, for rules whose inputs vary a lot. The
+# per-cell-type h5ads span 0.12 GB (Memory_B_CD27lo) to 9.8 GB (Intermediate_monocyte), so one
+# flat request either wastes ~80% of a large reservation or is too small for the big ones.
+# Calibration: a 9.77 GB input peaked at 40.8 GB RSS by the first write, and
+# highly_variable_genes (which copies the layer before subsetting) runs after that - hence 8x,
+# which leaves roughly 50% headroom. The floor covers the size-independent cost of the imports
+# (torch/scvi) plus the obs-level work. Doubles on retry, like increment_memory.
+def memory_from_input(mb_per_gb=8000, floor_mb=20000, cap_mb=500000):
+    def mem(wildcards, input, attempt):
+        try:
+            gb = sum(os.path.getsize(f) for f in input) / 1e9
+        except OSError:
+            gb = 0.0  # input not materialised yet; fall back to the floor
+        scaled = max(floor_mb, gb * mb_per_gb) * (2 ** (attempt - 1))
+        return int(min(cap_mb, scaled))
+    return mem
+
+# Memory for a rule that DENSIFIES its input. 005a reads --full_h5, does X.todense() on the
+# FULL gene space and then makes further copies (StandardScaler, the train/test split), so the
+# cost tracks n_obs x n_vars, NOT the file size on disk - a sparse h5ad gives no hint of it.
+# Calibrated on the 15-resolution runs of 2026-12-15, where peak RSS came to a steady
+# 5.2-5.4x the float32 dense size:
+#     CD4_CM                 60302 x 28829 -> dense32  6632 MB, peak RSS 34425 MB (5.19x)
+#     Intermediate_monocyte 116527 x 29578 -> dense32 13148 MB, peak RSS 71260 MB (5.42x)
+# copies=8 therefore leaves about 50% headroom over the worst observed ratio.
+def _h5ad_shape(path):
+    """(n_obs, n_vars) of an h5ad's X, read from metadata without loading the matrix."""
+    import h5py
+    with h5py.File(path, "r") as f:
+        x = f["X"]
+        if "shape" in x.attrs:            # sparse (csr/csc): shape is an attribute
+            return tuple(int(v) for v in x.attrs["shape"])
+        return tuple(int(v) for v in x.shape)   # dense dataset
+
+def memory_from_dense(which=0, bytes_per_value=4, copies=8, floor_mb=10000,
+                      fallback_mb=400000, cap_mb=1000000):
+    """Size memory from input[which]'s SHAPE rather than its file size.
+
+    If the shape cannot be read - the file does not exist yet (DAG building) or h5py is not
+    importable in the snakemake master env - fall back to `fallback_mb`, the flat value this
+    rule used before, rather than to the floor. An undersized job is killed by LSF; an
+    oversized one only waits, and --restart-times is 0 so there is no second chance.
+    """
+    def mem(wildcards, input, attempt):
+        try:
+            n_obs, n_vars = _h5ad_shape(input[which])
+        except Exception:
+            return fallback_mb
+        mb = n_obs * n_vars * bytes_per_value * copies / (1024 ** 2)
+        return int(min(cap_mb, max(floor_mb, mb) * (2 ** (attempt - 1))))
+    return mem
+
 rule qc_raw:
     input:
-        "input_cluster_within_lineage/adata_manual_lineage_clean_{tissue}.h5ad"
+        inputdir + "/{tissue}.h5ad"
     output:
         "results/{tissue}/objects/adata_PCAd.h5ad",
         "results/{tissue}/tables/knee.txt",
         "results/{tissue}/objects/adata_unfilt_log1p_cp10k.h5ad"
     params:
+        tissue_col=config["tissue_col"],
+        label_group_col=config["label_group_col"],
         discard_other_inflams=config["discard_other_inflams"], 
+        sample_col=config["sample_col"],
         all_blood_immune=config["all_blood_immune"],
         min_nUMI=config["min_nUMI"],
         relative_grouping=config["relative_grouping"],
-        relative_nMAD_threshold=lambda wildcards: config["relative_nMAD_threshold_epithelial"] if wildcards.tissue == "all_Epithelial" else config["relative_nMAD_threshold"],
+        relative_nMAD_threshold=config["relative_nMAD_threshold"],
         nMad_directionality=config["nMad_directionality"],
         threshold_method=config["threshold_method"],
         min_nGene=config["min_nGene"],
@@ -31,8 +116,8 @@ rule qc_raw:
         use_MT_thresh_blood_gut_immune=config["use_MT_thresh_blood_gut_immune"],
         min_median_nCount_per_samp_blood=config["min_median_nCount_per_samp_blood"],
         min_median_nCount_per_samp_gut=config["min_median_nCount_per_samp_gut"],
-        min_median_nGene_per_samp_blood=lambda wildcards: config["min_median_nGene_per_samp_epi"] if wildcards.tissue == "all_Epithelial" else config["min_median_nGene_per_samp_nonepi"],
-        min_median_nGene_per_samp_gut=lambda wildcards: config["min_median_nGene_per_samp_epi"] if wildcards.tissue == "all_Epithelial" else config["min_median_nGene_per_samp_nonepi"],
+        min_median_nGene_per_samp_blood=config["min_median_nGene_per_samp_blood"],
+        min_median_nGene_per_samp_gut=config["min_median_nGene_per_samp_gut"],
         max_ncells_per_sample=config["max_ncells_per_sample"],
         min_ncells_per_sample=config["min_ncells_per_sample"],
         use_abs_per_samp=config["use_abs_per_samp"],
@@ -46,22 +131,22 @@ rule qc_raw:
         sample_level_grouping=config["sample_level_grouping"],
         cols_sample_relative_filter=config["cols_sample_relative_filter"],
         pref_matrix=config["pref_matrix"],
-        calc_hvgs_together=config["calc_hvgs_together"]
+        calc_hvgs_together=config["calc_hvgs_together"],
+        min_cells_per_gene=config["min_cells_per_gene"]
     resources:
-        mem=lambda wildcards: 1100000 if wildcards.tissue == 'all_Epithelial' else 200000, 
-        queue=lambda wildcards: 'teramem' if wildcards.tissue == 'all_Epithelial' else 'normal', 
-        mem_mb=lambda wildcards: 1100000 if wildcards.tissue == 'all_Epithelial' else 200000,
-        mem_mib=lambda wildcards: 1100000 if wildcards.tissue == 'all_Epithelial' else 200000,
-        disk_mb=lambda wildcards: 1100000 if wildcards.tissue == 'all_Epithelial' else 200000,
-        tmpdir="tmp",
-        threads=8 # all = 8
-    conda:
-        "scvi-env"
+        queue='normal',
+        mem_mb=memory_from_input(),
+        disk_mb=memory_from_input()
+    singularity:
+        "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
     shell:
         r"""
         python bin/001-raw_QC_update.py \
         --input_file {input} \
         --tissue {wildcards.tissue} \
+        --tissue_col {params.tissue_col} \
+        --sample_col {params.sample_col} \
+        --label_group_col {params.label_group_col} \
         --discard_other_inflams {params.discard_other_inflams} \
         --all_blood_immune {params.all_blood_immune} \
         --min_nUMI {params.min_nUMI} \
@@ -90,7 +175,8 @@ rule qc_raw:
         --sample_level_grouping {params.sample_level_grouping} \
         --cols_sample_relative_filter {params.cols_sample_relative_filter} \
         --pref_matrix {params.pref_matrix} \
-        --calc_hvgs_together {params.calc_hvgs_together}
+        --calc_hvgs_together {params.calc_hvgs_together} \
+        --min_cells_per_gene {params.min_cells_per_gene}
         """
 
 # Get the batch methods to use
@@ -102,17 +188,17 @@ if "scVI" in batch_methods:
             "results/{tissue}/objects/adata_PCAd.h5ad"
         output:
             "results/{tissue}/tables/batch_correction/scVI_matrix.npz"
-        conda:
-            "scvi-env_reserve"
+        singularity:
+            "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
         params:
             batch_column=config["batch_column"],
             correct_variable_only=config["correct_variable_only"]
         resources:
-            mem=250000, # All = 150000
-            queue='gpu-huge -gpu - -m "farm22-gpu0203 farm22-gpu0204"', # All = gpu-huge -gpu - -m "farm22-gpu0203 farm22-gpu0204"
-            mem_mb=250000,
-            mem_mib=250000,
-            disk_mb=250000,
+            mem=memory_from_input(mb_per_gb=10000, floor_mb=20000), # was 250000; 001b never densifies - scvi minibatches the sparse layer
+            queue='gpu -gpu num=1:j_exclusive=yes', # NB: lsf.yaml overrides this; keep the two in step
+            mem_mb=memory_from_input(mb_per_gb=10000, floor_mb=20000),
+            mem_mib=memory_from_input(mb_per_gb=10000, floor_mb=20000),
+            disk_mb=memory_from_input(mb_per_gb=10000, floor_mb=20000),
             tmpdir="tmp",
             threads=8 # all = 8
         shell:
@@ -134,17 +220,17 @@ if "scVI_default" in batch_methods:
             "results/{tissue}/objects/adata_PCAd.h5ad"
         output:
             "results/{tissue}/tables/batch_correction/scVI_default_matrix.npz"
-        conda:
-            "scvi-env_reserve"
+        singularity:
+            "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
         params:
             batch_column=config["batch_column"],
             correct_variable_only=config["correct_variable_only"]
         resources:
-            mem=480000, # All = 150000
-            queue='gpu-huge -gpu - -m "farm22-gpu0203 farm22-gpu0204"', # All = gpu-huge -gpu - -m "farm22-gpu0203 farm22-gpu0204"
-            mem_mb=480000,
-            mem_mib=480000,
-            disk_mb=480000,
+            mem=memory_from_input(mb_per_gb=10000, floor_mb=20000), # was 480000; 001b never densifies - scvi minibatches the sparse layer
+            queue='gpu -gpu num=1:j_exclusive=yes', # NB: lsf.yaml overrides this; keep the two in step
+            mem_mb=memory_from_input(mb_per_gb=10000, floor_mb=20000),
+            mem_mib=memory_from_input(mb_per_gb=10000, floor_mb=20000),
+            disk_mb=memory_from_input(mb_per_gb=10000, floor_mb=20000),
             tmpdir="tmp",
             threads=8 # all = 8
         shell:
@@ -166,17 +252,17 @@ if "Harmony" in batch_methods:
             "results/{tissue}/objects/adata_PCAd.h5ad"
         output:
             "results/{tissue}/tables/batch_correction/Harmony_matrix.npz"
-        conda:
-            "scvi-env_reserve"
+        singularity:
+            "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
         params:
             batch_column=config["batch_column"],
             correct_variable_only=config["correct_variable_only"]
         resources:
-            mem=150000, # All = 150000
-            queue='normal', # All = normal
-            mem_mb=150000,
-            mem_mib=150000,
-            disk_mb=150000,
+            mem=memory_from_input(mb_per_gb=10000, floor_mb=20000), # was 150000; 001b never densifies - scvi minibatches the sparse layer
+            queue='normal',
+            mem_mb=memory_from_input(mb_per_gb=10000, floor_mb=20000),
+            mem_mib=memory_from_input(mb_per_gb=10000, floor_mb=20000),
+            disk_mb=memory_from_input(mb_per_gb=10000, floor_mb=20000),
             tmpdir="tmp",
             threads=8 # all = 8
         shell:
@@ -201,14 +287,14 @@ if "scANVI" in batch_methods:
             scANVI_col=config["scANVI_annot_column"],
             batch_column=config["batch_column"],
             correct_variable_only=config["correct_variable_only"]
-        conda:
-            "scvi-env_reserve"
+        singularity:
+            "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
         resources:
-            mem=150000, # All = 150000
-            queue='gpu-huge -gpu - -m "farm22-gpu0203 farm22-gpu0204"', # All = gpu-huge -gpu - -m "farm22-gpu0203 farm22-gpu0204"
-            mem_mb=150000,
-            mem_mib=150000,
-            disk_mb=150000,
+            mem=memory_from_input(mb_per_gb=10000, floor_mb=20000), # was 150000; 001b never densifies - scvi minibatches the sparse layer
+            queue='gpu -gpu num=1:j_exclusive=yes', # NB: lsf.yaml overrides this; keep the two in step
+            mem_mb=memory_from_input(mb_per_gb=10000, floor_mb=20000),
+            mem_mib=memory_from_input(mb_per_gb=10000, floor_mb=20000),
+            disk_mb=memory_from_input(mb_per_gb=10000, floor_mb=20000),
             tmpdir="tmp",
             threads=8 # all = 8
         shell:
@@ -246,7 +332,7 @@ if config["benchmark_batch_correction"]:
             label_integration=config["scANVI_annot_column"],
             batch_column=config["batch_column"],
             var_explained_cols=config["var_explained_cols"]
-        conda:
+        singularity:
             "scib-env_reserve"
         resources:
             mem=450000, # All = 350000
@@ -284,8 +370,8 @@ else:
             "results/{tissue}/objects/adata_PCAd_batched.h5ad"
         params:
             method=config["pref_matrix"]
-        conda:
-            "scvi-env_reserve"
+        singularity:
+            "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
         resources:
             mem=100000, # All =150000
             queue='normal',
@@ -321,7 +407,7 @@ if config["use_bbknn"]:
             disk_mb=increment_memory(300000),
             tmpdir="tmp",
             threads=16
-        conda:
+        singularity:
             "bbknn"
         shell:
             r"""
@@ -346,8 +432,8 @@ if "Manual" in config["nn_choice"]:
             disk_mb=5000,
             tmpdir="tmp",
             threads=1
-        conda:
-            "scvi-env_reserve"
+        singularity:
+            "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
         shell:
             r"""
             echo {params.nn} > {output}
@@ -364,7 +450,7 @@ if "array" in config["nn_choice"]:
             "results/{tissue}/tables/nn_array/adata_PCAd_batched_{nn_value}.h5ad"
         params:
             batch_column=config["batch_column"]
-        conda:
+        singularity:
             "scib-env"
         resources:
             mem=increment_memory(750000), # All = 350000
@@ -435,8 +521,8 @@ rule get_umap:
         disk_mb=increment_memory(100000), 
         tmpdir="tmp",
         threads=32 # All =32
-    conda:
-        "scvi-env_reserve"
+    singularity:
+        "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
     shell:
         r"""
         python bin/003-umap_embedding.py \
@@ -465,8 +551,8 @@ rule cluster_array:
         disk_mb=lambda wildcards: 60000 if wildcards.tissue == 'all_Epithelial' else 40000,
         tmpdir="tmp",
         threads=16 # All 16
-    conda:
-        "single_cell"
+    singularity:
+        "/software/hgi/softpack/installs/groups/sc-eqtl-ibd//keras_single_cell/1-scripts/singularity.sif"
     shell:
         r"""
         mkdir -p results/{wildcards.tissue}/tables/clustering_array
@@ -501,8 +587,8 @@ if config["optimise_run_params"]:
             disk_mb=get_mem_mb,
             tmpdir="tmp",
             threads=20 # Aids parallelisation. For all , use 20 threads and 750000 memory 
-        conda:
-            "single_cell"
+        singularity:
+            "/software/hgi/softpack/installs/groups/sc-eqtl-ibd//keras_single_cell/1-scripts/singularity.sif"
         shell:
             r"""
             mkdir -p results/{wildcards.tissue}/tables/keras-grid_search
@@ -530,8 +616,8 @@ else:
             disk_mb=1000,
             tmpdir="tmp",
             threads=1
-        conda:
-            "scvi-env_reserve"
+        singularity:
+            "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
         params:
             activation=config["activation"],
             loss=config["loss"],
@@ -562,15 +648,16 @@ rule test_clusters_keras:
     output:
         "results/{tissue}/tables/clustering_array/leiden_{clustering_resolution}/base-model_report.tsv.gz"
     resources:
-        mem= lambda wildcards: 1000000 if wildcards.tissue == 'all_Epithelial' else 400000,
+        # input[3] is adata_unfilt_log1p_cp10k.h5ad - the --full_h5 that 005a densifies.
+        mem=memory_from_dense(which=3),
         queue= lambda wildcards: 'teramem' if wildcards.tissue == 'all_Epithelial' else 'normal',
-        mem_mb=lambda wildcards: 1000000 if wildcards.tissue == 'all_Epithelial' else 400000,
-        mem_mib=lambda wildcards: 1000000 if wildcards.tissue == 'all_Epithelial' else 400000,
-        disk_mb=lambda wildcards: 1000000 if wildcards.tissue == 'all_Epithelial' else 400000,
+        mem_mb=memory_from_dense(which=3),
+        mem_mib=memory_from_dense(which=3),
+        disk_mb=memory_from_dense(which=3),
         tmpdir="tmp",
         threads=16 # All 16
-    conda:
-        "single_cell"
+    singularity:
+        "/software/hgi/softpack/installs/groups/sc-eqtl-ibd//keras_single_cell/1-scripts/singularity.sif"
     shell:
         r"""
         mkdir -p results/{wildcards.tissue}/tables/clustering_array
@@ -608,8 +695,8 @@ rule cluster_qc_summarise_keras:
         consistent_failing_cluster_proportion=config["consistent_failing_cluster_proportion"],
         num_consistent_failing_clusters=config["num_consistent_failing_clusters"],
         use_cluster_QC=config["use_cluster_QC"]
-    conda:
-        "scvi-env"
+    singularity:
+        "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
     resources:
         mem=80000, # All - 350000
         queue='normal', # All - normal
@@ -652,8 +739,8 @@ rule combine_adatas_original:
         gather_accross_tissues
     output:
         "results/combined/objects/adata_grouped_post_cluster_QC.h5ad"
-    conda:
-        "scvi-env"
+    singularity:
+        "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
     params:
         base_tissue_original_h5=config["base_tissue_original_h5"],
         concatenated_values=concatenated_values,
@@ -702,8 +789,8 @@ rule make_lineage_prediction_model:
         disk_mb=1000000,
         tmpdir="tmp",
         threads=4
-    conda:
-        "single_cell"
+    singularity:
+        "/software/hgi/softpack/installs/groups/sc-eqtl-ibd//keras_single_cell/1-scripts/singularity.sif"
     shell:
         r"""
         path="results/combined/tables/keras-grid_search"
@@ -744,8 +831,8 @@ rule add_celltypist:
         disk_mb=increment_memory(300000),
         tmpdir="tmp",
         threads=16 
-    conda:
-        "scvi-env"
+    singularity:
+        "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
     shell:
         r"""
         mkdir -p results/combined/figures/annotation
@@ -795,8 +882,8 @@ rule add_predictions_filter:
         "results/{tissue}/tables/annotation/keras/optimum_res_all_cells_all_probabilities.txt"
     output:
         "results/{tissue}/objects/adata_raw_predicted_celltypes_filtered.h5ad"
-    conda:
-        "scvi-env_reserve"
+    singularity:
+        "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
     params:
         probability_threshold=config["probability_threshold"]
     resources:

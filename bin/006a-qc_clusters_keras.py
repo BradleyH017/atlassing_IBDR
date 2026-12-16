@@ -241,6 +241,10 @@ def main():
         return float(column_name.split("_")[-1])
 
     adata = sc.read_h5ad(f"results/{tissue}/objects/adata_PCAd_batched_umap.h5ad") 
+    # Remember what the obs index is called before flattening it into a column: the index name
+    # is whatever the input h5ad carried ("cell" for round 1's objects, "col" for the
+    # per-cell-type objects out of 000-filter_h5ad.py), and it is restored at the end of main().
+    obs_index_name = adata.obs.index.name or "index"  # unnamed -> reset_index calls it "index"
     adata.obs.reset_index(inplace=True)
     file_paths = glob.glob(f"results/{tissue}/tables/clustering_array/leiden_*")
 
@@ -658,10 +662,18 @@ def main():
     cols_to_keep = [col for col in adata.obs.columns if not col.startswith('leiden_')] # Removing unwanted columns
     # Create a new DataFrame with only the columns that do not start with "leiden_"
     adata.obs = adata.obs[cols_to_keep]
-    l=tissue.split("_")[1]
+    # Round 1's tissues are named 'all_<Lineage>' and the cluster labels took the lineage as
+    # their prefix, hence split("_")[1]. Round 2's {tissue} is a CELL TYPE instead
+    # ('Intermediate_monocyte', 'CD4_CM', 'NK2'), where that expression yields a misleading
+    # fragment ('monocyte', 'CM') and raises IndexError outright on a name with no underscore.
+    # Keep the round-1 rule for round-1 names; use the whole cell-type name otherwise.
+    if tissue.startswith("all_"):
+        l = tissue.split("_")[1]
+    else:
+        l = tissue
     adata.obs['final_clusters'] = adata.obs['final_clusters'].apply(lambda x: f'{l}_{x}')
     adata.obs = adata.obs.rename(columns={"final_clusters": "leiden"})
-    adata.obs.set_index("cell", inplace=True)
+    adata.obs.set_index(obs_index_name, inplace=True)  # was "cell": see obs_index_name above
 
     # Save the anndata
     adata.write(f"results/{tissue}/objects/adata_clusters_post_clusterQC.h5ad")

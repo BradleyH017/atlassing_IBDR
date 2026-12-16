@@ -6,7 +6,8 @@ envvars:
 
 rule all:
     input:
-        expand("results/{tissue}/tables/clustering_array/leiden_{clustering_resolution}/adata_PCAd_batched_umap_{clustering_resolution}.h5ad", tissue=config["tissue"], clustering_resolution=config["clustering_resolutions"])
+        expand("results/{tissue}/tables/clustering_array/leiden_{clustering_resolution}/adata_PCAd_batched_umap_{clustering_resolution}.h5ad", tissue=config["tissue"], clustering_resolution=config["clustering_resolutions"]),
+        expand("results/{tissue}/tables/batch_correction/scVI_normalised_matrix.npz", tissue=config["tissue"])
 
 # Define memory increment function
 def increment_memory(base_memory):
@@ -113,7 +114,7 @@ if "scVI" in batch_methods:
         output:
             "results/{tissue}/tables/batch_correction/scVI_matrix.npz",
             "results/{tissue}/tables/batch_correction/scVI_normalised_matrix.npz",
-            "results/{tissue}/tables/batch_correction/scVI_model.pt"
+            "results/{tissue}/tables/batch_correction/model.pt"
         singularity:
             "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
         params:
@@ -121,8 +122,8 @@ if "scVI" in batch_methods:
             correct_variable_only=config["correct_variable_only"],
         resources:
             queue='gpu-normal -gpu - -m "farm22-gpu0203 farm22-gpu0204"', # Should be gpu-huge
-            mem_mb=60000, # 250000
-            disk_mb=60000
+            mem_mb=150000, # 250000
+            disk_mb=150000
         shell:
             r"""
             mkdir -p results/{wildcards.tissue}/tables/batch_correction

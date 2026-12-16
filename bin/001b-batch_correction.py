@@ -150,11 +150,15 @@ def main():
         sparse_matrix = sp.sparse.csc_matrix(adata.obsm[SCVI_LATENT_KEY])
         sp.sparse.save_npz(f"results/{tissue}/tables/batch_correction/scVI_matrix.npz", sparse_matrix)
         # Also get the normalised expression and save both this and the model
+        print("Getting normalised expression")
         adata.obsm[f"{SCVI_LATENT_KEY}-normalised"] = model.get_normalized_expression()
         sparse_expr_matrix = sp.sparse.csc_matrix(adata.obsm[f"{SCVI_LATENT_KEY}-normalised"])
+        print("Saving normalised expression")
         sp.sparse.save_npz(f"results/{tissue}/tables/batch_correction/scVI_normalised_matrix.npz", sparse_expr_matrix)
         # Save model
-        model.save(f"results/{tissue}/tables/batch_correction/scVI_model.pt")
+        print("Saving model")
+        model.save(f"results/{tissue}/tables/batch_correction", overwrite=True)
+
     
     
     if "scVI_default" in batch_correction:

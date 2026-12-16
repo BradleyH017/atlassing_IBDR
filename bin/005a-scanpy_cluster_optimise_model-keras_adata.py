@@ -1035,15 +1035,43 @@ def main():
             model_cp = model_report.copy()
             model_cp.reset_index(inplace=True)
             model_cp[options.cluster_col] = model_cp['index']
-            mcc_add = model_cp[[options.cluster_col, "MCC"]]
+            mcc_add = model_cp[[options.cluster_col, "MCC"]].copy()   # .copy(): silences SettingWithCopyWarning
             mcc_add['reproducible'] = "no"
             mcc_add.loc[mcc_add['MCC'].astype(float) > 0.75, 'reproducible'] = "yes"
-            adata.obs.reset_index("cell", inplace=True)
+            # 'MCC' is ALSO a real gene symbol, and by this point `adata` is the full-gene-space
+            # object read from --full_h5 (see the "Getting expression from additional dataset"
+            # block), whose var_names are symbols. An obs column called 'MCC' therefore makes
+            #     sc.pl.umap(adata, color="MCC")
+            # ambiguous, and anndata refuses it with
+            #     ValueError: Key MCC could be found in both .var_names and .obs.columns
+            # MCC is present in every per-cell-type gene space, so this hit every job. Give the
+            # two plotting columns names that no gene uses. Nothing downstream reads them -
+            # `adata` is never written here; they exist only to colour the two UMAPs below.
+            def _free_obs_name(base):
+                name, i = base, 1
+                while name in adata.var_names or name in adata.obs.columns:
+                    i += 1
+                    name = f"{base}_{i}"
+                return name
+            mcc_col = _free_obs_name("keras_MCC")
+            rep_col = _free_obs_name("keras_reproducible")
+            mcc_add = mcc_add.rename(columns={"MCC": mcc_col, "reproducible": rep_col})
+            # The obs index name is whatever the input h5ad carried - round 1's objects
+            # happen to use "cell", but the per-cell-type objects from
+            # endotyping_scrna/mrVI/scripts/000-filter_h5ad.py use "col", and
+            # 001-raw_QC_update.py (L880/L885) preserves whatever name it is given rather
+            # than imposing one. Hard-coding "cell" here made reset_index raise
+            #   KeyError: 'Requested level (cell) does not match index name (col)'
+            # AFTER the model report had already been written, so snakemake deleted a
+            # perfectly good output. Read the name instead of assuming it.
+            idx_name = adata.obs.index.name or "index"  # unnamed -> reset_index calls it "index"
+            adata.obs.reset_index(inplace=True)
             adata.obs = adata.obs.merge(mcc_add, on=options.cluster_col, how="left")
-            adata.obs.set_index("cell", inplace=True)
-            sc.pl.umap(adata, color = "MCC", save=f"_MCC.png")
+            adata.obs.set_index(idx_name, inplace=True)
+            # Figure filenames deliberately unchanged - only the obs column names moved.
+            sc.pl.umap(adata, color = mcc_col, save=f"_MCC.png")
             print("Saved umap for MCC")
-            sc.pl.umap(adata, color = "reproducible", save=f"_MCC_gt_0pt75.png")
+            sc.pl.umap(adata, color = rep_col, save=f"_MCC_gt_0pt75.png")
 
         # Save the test results - each row is a cell and the columns are the
         # prob of that cell belonging to a particular class.
