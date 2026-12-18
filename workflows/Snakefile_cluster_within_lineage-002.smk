@@ -1,10 +1,22 @@
 configfile: "configs/config_subcluster_within_celltype.yaml" # round2 config + subcluster WITHIN cell type
-inputdir = "/lustre/scratch125/humgen/projects_v2/ibdresponse/analysis/bradley_analysis/endotyping_scrna/mrVI/input/figures/per_celltype"
+import glob, os, re, sys
+
+# Directory of per-cell-type h5ads to subcluster. Set `inputdir:` in the config rather than
+# here, so pointing the pipeline at a different set of inputs never means editing the
+# workflow. Override from the command line with `--config inputdir=/some/other/path`.
+inputdir = config.get("inputdir")
+if not inputdir:
+    raise ValueError(
+        "config['inputdir'] is not set. Add an `inputdir:` key to "
+        "configs/config_subcluster_within_celltype.yaml giving the directory of "
+        "per-cell-type .h5ad files to subcluster, or pass --config inputdir=/path/to/dir")
+inputdir = os.path.normpath(os.path.expanduser(str(inputdir)))  # tolerate a trailing slash / ~
+if not os.path.isdir(inputdir):
+    raise ValueError(f"config['inputdir'] is not a directory: {inputdir}")
 
 # The {tissue} wildcard is a CELL TYPE here. AVAILABLE is whatever 000-filter_h5ad.py wrote:
 # that script applies all the QC, so cell types its sample/coverage rules emptied are simply
 # absent from the directory and never get subclustered.
-import glob, os, re, sys
 AVAILABLE = sorted(os.path.basename(f)[:-len(".h5ad")]
                    for f in glob.glob(os.path.join(inputdir, "*.h5ad")))
 if not AVAILABLE:
@@ -32,7 +44,9 @@ wildcard_constraints:
 
 rule all:
     input:
-        expand("results/{tissue}/objects/adata_clusters_post_clusterQC.h5ad", tissue=CELLTYPES)
+        # markers_status.txt is the end of the chain: it depends on the post-QC object and
+        # the optimum resolution, so asking for it pulls the whole DAG through.
+        expand("results/{tissue}/tables/markers/markers_status.txt", tissue=CELLTYPES)
 
 # Define memory increment function
 def increment_memory(base_memory):
@@ -687,6 +701,9 @@ rule cluster_qc_summarise_keras:
         gather_within_tissue
     output:
         "results/{tissue}/objects/adata_clusters_post_clusterQC.h5ad",
+        # 006a has always written this; declaring it lets rule marker_genes depend on it
+        # instead of treating it as a file that must already exist.
+        "results/{tissue}/tables/optim_resolution.txt",
     params:
         max_proportion=config["max_proportion"],
         min_ncells=config["min_ncells"],
@@ -720,6 +737,75 @@ rule cluster_qc_summarise_keras:
             --use_cluster_QC {params.use_cluster_QC}
 
         """
+
+
+# Marker genes for the final subclusters, and a dotplot of the most informative ones.
+# Skips cleanly (empty tables + a labelled placeholder panel) when 006a recorded no optimum
+# resolution, so a cell type that does not subcluster reproducibly never gets a marker list.
+rule marker_genes:
+    input:
+        optim="results/{tissue}/tables/optim_resolution.txt",
+        clusters="results/{tissue}/objects/adata_clusters_post_clusterQC.h5ad",
+        full="results/{tissue}/objects/adata_unfilt_log1p_cp10k.h5ad",
+    output:
+        all_markers="results/{tissue}/tables/markers/marker_genes_all.tsv.gz",
+        filtered="results/{tissue}/tables/markers/marker_genes_filtered.tsv.gz",
+        dotplot="results/{tissue}/figures/markers/dotplot_markers.png",
+        status="results/{tissue}/tables/markers/markers_status.txt",
+    params:
+        cluster_col=config.get("marker_cluster_col", "leiden"),
+        layer=config.get("marker_layer", "log1p_cp10k"),
+        method=config.get("marker_method", "wilcoxon"),
+        max_pval_adj=config.get("marker_max_pval_adj", 0.05),
+        min_log2fc=config.get("marker_min_log2fc", 0.5),
+        min_pct_in=config.get("marker_min_pct_in", 0.25),
+        max_pct_out=config.get("marker_max_pct_out", 0.6),
+        min_pct_diff=config.get("marker_min_pct_diff", 0.1),
+        top_n=config.get("marker_top_n", 5),
+        rank_by=config.get("marker_rank_by", "score"),
+        min_cells_gene=config.get("marker_min_cells_gene", 10),
+        min_cells_cluster=config.get("marker_min_cells_cluster", 10),
+        standard_scale=config.get("marker_standard_scale", "var"),
+    singularity:
+        "/software/hgi/softpack/installs/users/eh19//test-scvi-reserve/33-scripts/singularity.sif"
+    resources:
+        # Dominated by reading adata_unfilt_log1p_cp10k.h5ad (the full gene space) and
+        # subsetting it; the wilcoxon test itself works gene-chunk-wise on the sparse matrix.
+        mem=memory_from_input(mb_per_gb=12000, floor_mb=20000),
+        queue='normal',
+        mem_mb=memory_from_input(mb_per_gb=12000, floor_mb=20000),
+        mem_mib=memory_from_input(mb_per_gb=12000, floor_mb=20000),
+        disk_mb=memory_from_input(mb_per_gb=12000, floor_mb=20000),
+        tmpdir="tmp",
+        threads=4
+    shell:
+        r"""
+        mkdir -p results/{wildcards.tissue}/tables/markers
+        mkdir -p results/{wildcards.tissue}/figures/markers
+        python bin/006c-marker_genes_dotplot.py \
+            --tissue {wildcards.tissue} \
+            --optim_resolution_f {input.optim} \
+            --cluster_h5 {input.clusters} \
+            --full_h5 {input.full} \
+            --cluster_col {params.cluster_col} \
+            --layer {params.layer} \
+            --method {params.method} \
+            --max_pval_adj {params.max_pval_adj} \
+            --min_log2fc {params.min_log2fc} \
+            --min_pct_in {params.min_pct_in} \
+            --max_pct_out {params.max_pct_out} \
+            --min_pct_diff {params.min_pct_diff} \
+            --top_n {params.top_n} \
+            --rank_by {params.rank_by} \
+            --min_cells_gene {params.min_cells_gene} \
+            --min_cells_cluster {params.min_cells_cluster} \
+            --standard_scale {params.standard_scale} \
+            --out_all {output.all_markers} \
+            --out_filtered {output.filtered} \
+            --out_dotplot {output.dotplot} \
+            --out_status {output.status}
+        """
+
 
 '''
 # Define function to aggregate these across lineages and output to a single file
